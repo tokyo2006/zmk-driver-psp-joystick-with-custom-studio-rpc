@@ -24,9 +24,17 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
+/*
+ * DYA Studio already ships a dedicated Joystick page. Advertise it so other
+ * Studio clients (and the Subsystems tab) can open the same controls.
+ */
+static char *psp_joystick_ui_urls[] = {
+    "https://studio.dya.cormoran.works/joystick",
+};
+
 static struct zmk_rpc_custom_subsystem_meta psp_joystick_subsystem_meta = {
-    .ui_urls = NULL,
-    .ui_urls_count = 0,
+    .ui_urls = psp_joystick_ui_urls,
+    .ui_urls_count = ARRAY_SIZE(psp_joystick_ui_urls),
     .security = ZMK_STUDIO_RPC_HANDLER_UNSECURED,
 };
 
@@ -58,6 +66,8 @@ static void fill_state(const struct device *dev, tokyo2006_psp_joystick_PspJoyst
     s->max_x = psp_joystick_state_get_max_x(dev);
     s->min_y = psp_joystick_state_get_min_y(dev);
     s->max_y = psp_joystick_state_get_max_y(dev);
+    s->arrow_mode = psp_joystick_state_get_arrow_mode(dev);
+    s->arrow_threshold_percent = psp_joystick_state_get_arrow_threshold_percent(dev);
 
     s->has_deadzone_percent = true;
     s->has_max_speed = true;
@@ -73,6 +83,8 @@ static void fill_state(const struct device *dev, tokyo2006_psp_joystick_PspJoyst
     s->has_max_x = true;
     s->has_min_y = true;
     s->has_max_y = true;
+    s->has_arrow_mode = true;
+    s->has_arrow_threshold_percent = true;
 }
 
 static int handle_get_state(const tokyo2006_psp_joystick_GetStateRequest *req,
@@ -118,6 +130,8 @@ static int handle_set_state(const tokyo2006_psp_joystick_SetStateRequest *req,
     APPLY(max_x, psp_joystick_state_set_max_x);
     APPLY(min_y, psp_joystick_state_set_min_y);
     APPLY(max_y, psp_joystick_state_set_max_y);
+    APPLY(arrow_mode, psp_joystick_state_set_arrow_mode);
+    APPLY(arrow_threshold_percent, psp_joystick_state_set_arrow_threshold_percent);
 
 #undef APPLY
 

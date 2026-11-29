@@ -9,10 +9,14 @@
 
 #include <zephyr/device.h>
 #include <zephyr/drivers/adc.h>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
 #include <zephyr/input/input.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/util.h>
+
+#include <zmk/event_manager.h>
+#include <zmk/events/layer_state_changed.h>
 
 #include <tokyo2006/psp-joystick/psp_joystick_math.h>
 #include <tokyo2006/psp-joystick/psp_joystick_state.h>
@@ -22,10 +26,12 @@ LOG_MODULE_REGISTER(psp_joystick, CONFIG_ZMK_PSP_JOYSTICK_LOG_LEVEL);
 #define PSP_RING_SIZE 64
 #define PSP_CAL_WINDOW 16
 #define PSP_ADC_MAX 4095
+#define PSP_HALF_SCALE 32767
 #define PSP_FIRST_TICK_MS 1000
 #define PSP_CAL_SPREAD_LIMIT (PSP_ADC_MAX / 5)
 #define PSP_CAL_CENTER_LIMIT (PSP_ADC_MAX / 4)
 #define PSP_MANUAL_SPREAD_LIMIT (PSP_ADC_MAX / 10)
+#define PSP_RECENTER_WINDOW (PSP_ADC_MAX / 16)
 
 struct psp_joystick_config {
     struct adc_dt_spec adc_x;
@@ -33,9 +39,14 @@ struct psp_joystick_config {
     uint16_t sample_interval_ms;
     uint16_t auto_center_ms;
     bool auto_center;
+    bool auto_recenter;
+    uint16_t auto_recenter_ms;
     bool invert_x;
     bool invert_y;
     bool swap_xy;
+    bool arrow_mode;
+    uint8_t arrow_threshold_percent;
+    int8_t arrow_layer;
     bool has_dt_center;
     int16_t dt_center_x;
     int16_t dt_center_y;
@@ -61,6 +72,9 @@ struct psp_joystick_data {
     bool calibrating;
     bool calibration_done;
     bool skip_auto_center;
+    uint16_t recenter_count;
+    uint8_t arrow_dir;
+    bool layer_arrow_active;
     bool reported_nonzero;
     bool adc_error_logged;
     bool ema_valid;
@@ -69,6 +83,20 @@ struct psp_joystick_data {
     int32_t remainder_x;
     int32_t remainder_y;
 };
+
+#if IS_ENABLED(CONFIG_ZMK_PSP_JOYSTICK_DEDICATED_WORKQUEUE)
+K_THREAD_STACK_DEFINE(psp_joystick_work_q_stack, CONFIG_ZMK_PSP_JOYSTICK_WORKQUEUE_STACK_SIZE);
+static struct k_work_q psp_joystick_work_q;
+static bool psp_joystick_work_q_started;
+
+#define PSP_WORKQ_SCHEDULE(dwork, delay)                                                           \
+    k_work_schedule_for_queue(&psp_joystick_work_q, dwork, delay)
+#define PSP_WORKQ_RESCHEDULE(dwork, delay)                                                         \
+    k_work_reschedule_for_queue(&psp_joystick_work_q, dwork, delay)
+#else
+#define PSP_WORKQ_SCHEDULE(dwork, delay) k_work_schedule(dwork, delay)
+#define PSP_WORKQ_RESCHEDULE(dwork, delay) k_work_reschedule(dwork, delay)
+#endif
 
 static int psp_read_channel(const struct adc_dt_spec *spec, uint16_t *out) {
     uint16_t buffer = 0;
@@ -234,6 +262,8 @@ int psp_joystick_driver_load_defaults(const struct device *dev) {
     state->invert_x = config->invert_x;
     state->invert_y = config->invert_y;
     state->swap_xy = config->swap_xy;
+    state->arrow_mode = config->arrow_mode;
+    state->arrow_threshold_percent = CLAMP(config->arrow_threshold_percent, 1, 95);
     state->center_x =
         CLAMP(config->has_dt_center ? config->dt_center_x : PSP_JOYSTICK_CENTER_DEFAULT, 0, 4095);
     state->center_y =
@@ -249,8 +279,50 @@ int psp_joystick_driver_apply_state(const struct device *dev) {
     struct psp_joystick_data *data = dev->data;
 
     data->state.sample_interval_ms = CLAMP(data->state.sample_interval_ms, 4, 50);
-    k_work_reschedule(&data->work, K_MSEC(data->state.sample_interval_ms));
+    PSP_WORKQ_RESCHEDULE(&data->work, K_MSEC(data->state.sample_interval_ms));
     return 0;
+}
+
+enum psp_arrow_dir {
+    PSP_ARROW_NONE = 0,
+    PSP_ARROW_UP,
+    PSP_ARROW_DOWN,
+    PSP_ARROW_LEFT,
+    PSP_ARROW_RIGHT,
+};
+
+static uint16_t psp_arrow_code(uint8_t dir) {
+    switch (dir) {
+    case PSP_ARROW_UP:
+        return INPUT_KEY_UP;
+    case PSP_ARROW_DOWN:
+        return INPUT_KEY_DOWN;
+    case PSP_ARROW_LEFT:
+        return INPUT_KEY_LEFT;
+    case PSP_ARROW_RIGHT:
+        return INPUT_KEY_RIGHT;
+    default:
+        return 0;
+    }
+}
+
+static int16_t psp_arrow_magnitude(uint8_t dir, int16_t x, int16_t y) {
+    return (dir == PSP_ARROW_LEFT || dir == PSP_ARROW_RIGHT) ? abs((int32_t)x) : abs((int32_t)y);
+}
+
+static void psp_arrow_set(struct psp_joystick_data *data, uint8_t dir) {
+    if (dir == data->arrow_dir) {
+        return;
+    }
+
+    if (data->arrow_dir != PSP_ARROW_NONE) {
+        input_report_key(data->dev, psp_arrow_code(data->arrow_dir), 0, dir == PSP_ARROW_NONE,
+                         K_NO_WAIT);
+    }
+    if (dir != PSP_ARROW_NONE) {
+        input_report_key(data->dev, psp_arrow_code(dir), 1, true, K_NO_WAIT);
+    }
+    data->arrow_dir = dir;
 }
 
 static void psp_joystick_work_cb(struct k_work *work) {
@@ -297,6 +369,35 @@ static void psp_joystick_work_cb(struct k_work *work) {
     }
 
     struct psp_joystick_runtime_state *state = &data->state;
+
+    /*
+     * Track slow rest drift / mechanical hysteresis: after the stick has
+     * stayed still near the current center for auto-recenter-ms, move the
+     * center to the median of the recent samples. This keeps the pointer
+     * from drifting left after a left push (or right after a right push)
+     * without needing a large deadzone.
+     */
+    if (data->calibration_done && config->auto_recenter && data->ring_count >= PSP_CAL_WINDOW) {
+        int32_t dx = abs((int32_t)raw_x - state->center_x);
+        int32_t dy = abs((int32_t)raw_y - state->center_y);
+        uint16_t target = (uint16_t)CLAMP(
+            config->auto_recenter_ms / MAX(state->sample_interval_ms, 1), 4, 1000);
+
+        if (dx <= PSP_RECENTER_WINDOW && dy <= PSP_RECENTER_WINDOW) {
+            if (++data->recenter_count >= target) {
+                uint16_t cx, cy, sx, sy;
+                measurement_from_ring(data, PSP_CAL_WINDOW, &cx, &cy, &sx, &sy);
+                if (sx < PSP_MANUAL_SPREAD_LIMIT && sy < PSP_MANUAL_SPREAD_LIMIT) {
+                    state->center_x = (int16_t)cx;
+                    state->center_y = (int16_t)cy;
+                }
+                data->recenter_count = 0;
+            }
+        } else {
+            data->recenter_count = 0;
+        }
+    }
+
     int16_t x = psp_joystick_normalize(raw_x, state->center_x, state->min_x, state->max_x);
     int16_t y = psp_joystick_normalize(raw_y, state->center_y, state->min_y, state->max_y);
 
@@ -319,6 +420,40 @@ static void psp_joystick_work_cb(struct k_work *work) {
     }
 
     psp_joystick_apply_transforms(&x, &y, state->swap_xy, state->invert_x, state->invert_y);
+
+    if (state->arrow_mode || data->layer_arrow_active) {
+        int32_t threshold = (int32_t)state->arrow_threshold_percent * PSP_HALF_SCALE / 100;
+        int32_t ax = abs((int32_t)x);
+        int32_t ay = abs((int32_t)y);
+        uint8_t candidate = PSP_ARROW_NONE;
+
+        if (ax >= threshold && ax >= ay) {
+            candidate = x > 0 ? PSP_ARROW_RIGHT : PSP_ARROW_LEFT;
+        } else if (ay >= threshold) {
+            candidate = y > 0 ? PSP_ARROW_DOWN : PSP_ARROW_UP;
+        }
+
+        if (data->arrow_dir != PSP_ARROW_NONE) {
+            int32_t magnitude = psp_arrow_magnitude(data->arrow_dir, x, y);
+            int32_t release = threshold * 6 / 10;
+
+            if (magnitude >= release) {
+                if (candidate == PSP_ARROW_NONE) {
+                    candidate = data->arrow_dir;
+                } else if (candidate != data->arrow_dir &&
+                           psp_arrow_magnitude(candidate, x, y) < magnitude * 12 / 10) {
+                    candidate = data->arrow_dir;
+                }
+            }
+        }
+
+        psp_arrow_set(data, candidate);
+        goto reschedule;
+    }
+
+    if (data->arrow_dir != PSP_ARROW_NONE) {
+        psp_arrow_set(data, PSP_ARROW_NONE);
+    }
 
     x = psp_joystick_apply_deadzone(x, state->deadzone_percent);
     y = psp_joystick_apply_deadzone(y, state->deadzone_percent);
@@ -348,7 +483,7 @@ static void psp_joystick_work_cb(struct k_work *work) {
     }
 
 reschedule:
-    k_work_reschedule(&data->work, K_MSEC(CLAMP(data->state.sample_interval_ms, 4, 50)));
+    PSP_WORKQ_RESCHEDULE(&data->work, K_MSEC(CLAMP(data->state.sample_interval_ms, 4, 50)));
 }
 
 static int psp_joystick_init(const struct device *dev) {
@@ -367,13 +502,49 @@ static int psp_joystick_init(const struct device *dev) {
     }
 
     k_work_init_delayable(&data->work, psp_joystick_work_cb);
+
+#if IS_ENABLED(CONFIG_ZMK_PSP_JOYSTICK_DEDICATED_WORKQUEUE)
+    if (!psp_joystick_work_q_started) {
+        k_work_queue_init(&psp_joystick_work_q);
+        k_work_queue_start(&psp_joystick_work_q, psp_joystick_work_q_stack,
+                           K_THREAD_STACK_SIZEOF(psp_joystick_work_q_stack),
+                           CONFIG_ZMK_PSP_JOYSTICK_WORKQUEUE_PRIORITY, NULL);
+        psp_joystick_work_q_started = true;
+    }
+#endif
+
     (void)psp_joystick_state_load_defaults(dev);
     if (psp_joystick_settings_install_dt_defaults != NULL) {
         (void)psp_joystick_settings_install_dt_defaults(dev);
     }
-    k_work_schedule(&data->work, K_MSEC(PSP_FIRST_TICK_MS));
+    PSP_WORKQ_SCHEDULE(&data->work, K_MSEC(PSP_FIRST_TICK_MS));
     return 0;
 }
+
+#if !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+static int psp_joystick_layer_listener(const zmk_event_t *eh) {
+    const struct zmk_layer_state_changed *ev = as_zmk_layer_state_changed(eh);
+    if (ev == NULL) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    const struct device *dev = DEVICE_DT_GET_ANY(tokyo2006_psp_joystick);
+    if (dev == NULL) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    const struct psp_joystick_config *config = dev->config;
+    struct psp_joystick_data *data = dev->data;
+    if (config->arrow_layer >= 0 && ev->layer == (uint8_t)config->arrow_layer) {
+        data->layer_arrow_active = ev->state;
+    }
+
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(psp_joystick_layer, psp_joystick_layer_listener);
+ZMK_SUBSCRIPTION(psp_joystick_layer, zmk_layer_state_changed);
+#endif /* central or unibody: split peripherals have no local layer state */
 
 #define PSP_JOYSTICK_INST(n)                                                                       \
     static const struct psp_joystick_config psp_joystick_config_##n = {                            \
@@ -382,9 +553,14 @@ static int psp_joystick_init(const struct device *dev) {
         .sample_interval_ms = DT_INST_PROP_OR(n, sample_interval_ms, 8),                           \
         .auto_center_ms = DT_INST_PROP_OR(n, auto_center_ms, 500),                                 \
         .auto_center = DT_INST_PROP_OR(n, auto_center, 1),                                         \
+        .auto_recenter = DT_INST_PROP_OR(n, auto_recenter, 1),                                     \
+        .auto_recenter_ms = DT_INST_PROP_OR(n, auto_recenter_ms, 1000),                            \
         .invert_x = DT_INST_PROP_OR(n, invert_x, 0),                                               \
         .invert_y = DT_INST_PROP_OR(n, invert_y, 0),                                               \
         .swap_xy = DT_INST_PROP_OR(n, swap_xy, 0),                                                 \
+        .arrow_mode = DT_INST_PROP_OR(n, arrow_mode, 0),                                           \
+        .arrow_threshold_percent = DT_INST_PROP_OR(n, arrow_threshold_percent, 50),                \
+        .arrow_layer = DT_INST_PROP_OR(n, arrow_layer, -1),                                        \
         .has_dt_center = DT_INST_NODE_HAS_PROP(n, center_x) && DT_INST_NODE_HAS_PROP(n, center_y), \
         .dt_center_x = DT_INST_PROP_OR(n, center_x, PSP_JOYSTICK_CENTER_DEFAULT),                  \
         .dt_center_y = DT_INST_PROP_OR(n, center_y, PSP_JOYSTICK_CENTER_DEFAULT),                  \
