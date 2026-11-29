@@ -9,6 +9,7 @@
 
 #include <zephyr/device.h>
 #include <zephyr/drivers/adc.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
 #include <zephyr/input/input.h>
 #include <zephyr/kernel.h>
@@ -36,6 +37,9 @@ LOG_MODULE_REGISTER(psp_joystick, CONFIG_ZMK_PSP_JOYSTICK_LOG_LEVEL);
 struct psp_joystick_config {
     struct adc_dt_spec adc_x;
     struct adc_dt_spec adc_y;
+    struct gpio_dt_spec button;
+    bool has_button;
+    uint8_t button_debounce_samples;
     uint16_t sample_interval_ms;
     uint16_t auto_center_ms;
     bool auto_center;
@@ -77,6 +81,8 @@ struct psp_joystick_data {
     bool layer_arrow_active;
     bool reported_nonzero;
     bool adc_error_logged;
+    uint8_t button_debounce;
+    bool button_state;
     bool ema_valid;
     int16_t ema_x;
     int16_t ema_y;
@@ -325,6 +331,28 @@ static void psp_arrow_set(struct psp_joystick_data *data, uint8_t dir) {
     data->arrow_dir = dir;
 }
 
+static void psp_button_sample(struct psp_joystick_data *data) {
+    const struct psp_joystick_config *config = data->dev->config;
+    if (!config->has_button) {
+        return;
+    }
+
+    bool pressed = gpio_pin_get_dt(&config->button) > 0;
+    if (pressed == data->button_state) {
+        data->button_debounce = 0;
+        return;
+    }
+
+    uint8_t need = config->button_debounce_samples ? config->button_debounce_samples : 3;
+    if (++data->button_debounce < need) {
+        return;
+    }
+
+    data->button_debounce = 0;
+    data->button_state = pressed;
+    input_report_key(data->dev, INPUT_BTN_0, pressed, true, K_NO_WAIT);
+}
+
 static void psp_joystick_work_cb(struct k_work *work) {
     struct k_work_delayable *dwork = k_work_delayable_from_work(work);
     struct psp_joystick_data *data = CONTAINER_OF(dwork, struct psp_joystick_data, work);
@@ -332,6 +360,8 @@ static void psp_joystick_work_cb(struct k_work *work) {
     const struct psp_joystick_config *config = dev->config;
     uint16_t raw_x;
     uint16_t raw_y;
+
+    psp_button_sample(data);
 
     int rc = psp_read_channel(&config->adc_x, &raw_x);
     if (rc == 0) {
@@ -501,6 +531,18 @@ static int psp_joystick_init(const struct device *dev) {
         return -EIO;
     }
 
+    if (config->has_button) {
+        if (!gpio_is_ready_dt(&config->button)) {
+            LOG_ERR("Button GPIO not ready");
+            return -ENODEV;
+        }
+        if (gpio_pin_configure_dt(&config->button, GPIO_INPUT) < 0) {
+            LOG_ERR("Failed to configure button GPIO");
+            return -EIO;
+        }
+        data->button_state = gpio_pin_get_dt(&config->button) > 0;
+    }
+
     k_work_init_delayable(&data->work, psp_joystick_work_cb);
 
 #if IS_ENABLED(CONFIG_ZMK_PSP_JOYSTICK_DEDICATED_WORKQUEUE)
@@ -572,6 +614,9 @@ ZMK_SUBSCRIPTION(psp_joystick_layer, zmk_layer_state_changed);
         .dt_max_speed = DT_INST_PROP_OR(n, max_speed, 8),                                          \
         .dt_curve_exponent_x100 = DT_INST_PROP_OR(n, curve_exponent_x100, 100),                    \
         .dt_smoothing_percent = DT_INST_PROP_OR(n, smoothing_percent, 0),                          \
+        .button = GPIO_DT_SPEC_INST_GET_OR(n, button_gpios, {0}),                                  \
+        .has_button = DT_INST_NODE_HAS_PROP(n, button_gpios),                                      \
+        .button_debounce_samples = DT_INST_PROP_OR(n, button_debounce_samples, 3),                 \
     };                                                                                             \
     static struct psp_joystick_data psp_joystick_data_##n;                                         \
     DEVICE_DT_INST_DEFINE(n, psp_joystick_init, NULL, &psp_joystick_data_##n,                      \

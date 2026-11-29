@@ -8,6 +8,16 @@ compatible: "tokyo2006,psp-joystick"
 include: [base.yaml]
 
 properties:
+  button-gpios:
+    type: phandle-array
+    description: |
+      Optional push switch on the stick (or a separate key) that shorts the
+      pin to GND when pressed. Reported as a mouse left click (INPUT_BTN_0).
+      Use GPIO_ACTIVE_LOW and GPIO_PULL_UP in the flag cell.
+  button-debounce-samples:
+    type: int
+    default: 3
+    description: Consecutive equal samples needed to accept a button change.
   io-channels:
     type: phandle-array
     required: true
